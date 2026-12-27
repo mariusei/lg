@@ -702,3 +702,51 @@ test "GitContext init - statuses from a real repository" {
     defer in_root.deinit();
     try std.testing.expectEqual(types.FileInfo.GitStatus.staged_renamed, in_root.getStatus("sub", true));
 }
+
+/// Expect every entry in `dir` except .git to have a status, looked up by the
+/// name the filesystem returns. Returns the number of entries checked.
+fn expectNoneClean(io: std.Io, ctx: *const GitContext, dir: std.Io.Dir) !usize {
+    var checked: usize = 0;
+    var iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".git")) continue;
+        errdefer std.debug.print("entry={x}\n", .{entry.name});
+        try std.testing.expect(ctx.getStatus(entry.name, entry.kind == .directory) != .clean);
+        checked += 1;
+    }
+    return checked;
+}
+
+test "GitContext init - decomposed (NFD) names on disk" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const nfd_dir = "me\u{301}";
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const repo = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(repo);
+    const sub = try std.fmt.allocPrint(allocator, "{s}/" ++ nfd_dir, .{repo});
+    defer allocator.free(sub);
+
+    try tmp.dir.createDirPath(io, nfd_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "cafe\u{301}.txt", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = nfd_dir ++ "/bla\u{30a}.txt", .data = "x" });
+
+    var git = try testContext("");
+    defer git.deinit();
+    // On macOS, `git init` enables core.precomposeunicode when it applies.
+    for ([_][]const []const u8{ &.{ "git", "init", "-q" }, &.{ "git", "add", "." } }) |argv| {
+        allocator.free(try git.runGit(io, repo, argv));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "u\u{308}.txt", .data = "x" });
+
+    var in_root = try GitContext.init(io, allocator, repo);
+    defer in_root.deinit();
+    try std.testing.expectEqual(@as(usize, 3), try expectNoneClean(io, &in_root, tmp.dir));
+
+    var dir = try tmp.dir.openDir(io, nfd_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var in_sub = try GitContext.init(io, allocator, sub);
+    defer in_sub.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try expectNoneClean(io, &in_sub, dir));
+}
