@@ -1,3 +1,17 @@
+//! Git status lookup for the listed directory.
+//!
+//! What: runs git once for the directory's prefix and once for its status, and
+//!       answers getStatus(name) for entries in that directory.
+//! Why:  keeps git's output format out of the listing and display code.
+//! How:  reads `git status --porcelain=v2 -z`. Under -z paths are unquoted, so
+//!       non-ASCII names match the filesystem, but they are relative to the
+//!       repository root; the prefix is stripped to key them by directory entry.
+//! Dependencies: the `git` executable on PATH; types.zig.
+//! Goal: every name git reports for this directory resolves to its status.
+//!
+//! Changelog:
+//! - 2026-12-27: Read status with -z; fix non-ASCII and renamed file status.
+
 const std = @import("std");
 const types = @import("types.zig");
 
@@ -25,6 +39,8 @@ pub const GitContext = struct {
             .rel_prefix = &.{},
         };
 
+        errdefer self.deinit();
+
         // Load git status - git itself will handle if not a repo
         try self.load(io, dir_path);
         return self;
@@ -37,62 +53,91 @@ pub const GitContext = struct {
             self.allocator.free(key.*);
         }
         self.statuses.deinit();
+        self.allocator.free(self.rel_prefix);
     }
 
-    /// Execute `git status --porcelain=v2` and parse output into hash map
-    fn load(self: *GitContext, io: std.Io, dir_path: []const u8) !void {
-        // TODO: Add environment variable isolation for security
-        // (requires inheriting current env + adding security vars)
-        const run_result = try std.process.run(self.allocator, io, .{
-            .argv = &.{ "git", "status", "--porcelain=v2", "--branch" },
+    /// Run git in `dir_path` and return its stdout. Caller owns the result.
+    fn runGit(self: *GitContext, io: std.Io, dir_path: []const u8, argv: []const []const u8) ![]u8 {
+        const result = try std.process.run(self.allocator, io, .{
+            .argv = argv,
             .cwd = .{ .path = dir_path },
             .stdout_limit = .limited(types.GIT_STATUS_MAX_OUTPUT),
         });
-        const stdout = run_result.stdout;
-        defer self.allocator.free(stdout);
-        defer self.allocator.free(run_result.stderr);
+        defer self.allocator.free(result.stderr);
+        errdefer self.allocator.free(result.stdout);
 
-        // Check exit status
-        switch (run_result.term) {
+        switch (result.term) {
             .exited => |code| if (code != 0) return error.GitCommandFailed,
             else => return error.GitCommandFailed,
         }
+        return result.stdout;
+    }
 
-        // Parse porcelain v2 format
-        var lines = std.mem.splitScalar(u8, stdout, '\n');
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
+    /// Load the directory's prefix and git status into the hash map
+    fn load(self: *GitContext, io: std.Io, dir_path: []const u8) !void {
+        // TODO: Add environment variable isolation for security
+        // (requires inheriting current env + adding security vars)
+        const prefix_out = try self.runGit(io, dir_path, &.{ "git", "rev-parse", "--show-prefix" });
+        defer self.allocator.free(prefix_out);
+        // Strip only the line terminator: directory names may end in whitespace.
+        self.rel_prefix = try self.allocator.dupe(u8, std.mem.trimEnd(u8, prefix_out, "\r\n"));
 
-            if (line[0] == '1' or line[0] == '2') {
-                // Tracked file entry
-                try self.parseTrackedFile(line);
-            } else if (line[0] == '?') {
-                // Untracked file entry
-                try self.parseUntrackedFile(line);
-            } else if (std.mem.startsWith(u8, line, "# branch.ab ")) {
+        const stdout = try self.runGit(io, dir_path, &.{ "git", "status", "--porcelain=v2", "--branch", "-z" });
+        defer self.allocator.free(stdout);
+        try self.parseStatus(stdout);
+    }
+
+    /// Parse NUL-separated porcelain v2 output.
+    fn parseStatus(self: *GitContext, output: []const u8) !void {
+        var entries = std.mem.splitScalar(u8, output, 0);
+        while (entries.next()) |entry| {
+            if (entry.len == 0) continue;
+
+            if (entry[0] == '1' or entry[0] == '2') {
+                try self.parseTrackedFile(entry);
+                // Renames and copies carry the original path in the next field.
+                // Consume it, or it would be parsed as an entry of its own.
+                if (entry[0] == '2') _ = entries.next() orelse return error.InvalidFormat;
+            } else if (entry[0] == '?') {
+                try self.parseUntrackedFile(entry);
+            } else if (std.mem.startsWith(u8, entry, "# branch.ab ")) {
                 // e.g. "# branch.ab +2 -1" (ahead 2, behind 1)
-                self.parseBranchAb(line["# branch.ab ".len..]);
+                self.parseBranchAb(entry["# branch.ab ".len..]);
             }
-            // Ignore other lines (e.g., '# branch.oid ...', '# branch.head ...')
-            // This is safe - git porcelain v2 format specifies these are metadata lines
+            // Ignore other entries (e.g., '# branch.oid ...', '# branch.head ...')
         }
     }
 
-    /// Parse tracked file line: "1 XY sub <mH> <mI> <mW> <hH> <hI> <path>"
-    fn parseTrackedFile(self: *GitContext, line: []const u8) !void {
-        // Format: "1 XY sub ...fields... path"
-        // We need: XY (2 chars) and path (everything after 8th field)
+    /// Store status for a root-relative path, keyed relative to rel_prefix.
+    /// Paths outside the listed directory are never looked up and are skipped.
+    fn putStatus(self: *GitContext, root_path: []const u8, status: types.FileInfo.GitStatus) !void {
+        const key = if (std.mem.endsWith(u8, root_path, "/") and std.mem.startsWith(u8, self.rel_prefix, root_path))
+            "./" // The listed directory, or a parent of it, is itself the entry
+        else if (std.mem.startsWith(u8, root_path, self.rel_prefix))
+            root_path[self.rel_prefix.len..]
+        else
+            return;
 
+        // Duplicate the path string since git output will be freed
+        const owned_key = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned_key);
+        try self.statuses.put(owned_key, status);
+    }
+
+    /// Parse tracked file entry: "1 XY sub <mH> <mI> <mW> <hH> <hI> <path>"
+    /// or rename/copy entry:     "2 XY sub <mH> <mI> <mW> <hH> <hI> <Xscore> <path>"
+    fn parseTrackedFile(self: *GitContext, line: []const u8) !void {
         var iter = std.mem.splitScalar(u8, line, ' ');
         _ = iter.next(); // Skip "1" or "2"
 
         const xy = iter.next() orelse return error.InvalidFormat;
         if (xy.len < 2) return error.InvalidFormat;
 
-        // Skip exactly 6 more fields (sub, mH, mI, mW, hH, hI)
+        // Skip sub, mH, mI, mW, hH, hI and, for renames/copies, Xscore.
         // Then everything remaining is the path (which may contain spaces)
+        const fields_before_path: usize = if (line[0] == '2') 7 else 6;
         var i: usize = 0;
-        while (i < 6) : (i += 1) {
+        while (i < fields_before_path) : (i += 1) {
             _ = iter.next() orelse return error.InvalidFormat;
         }
 
@@ -107,20 +152,16 @@ pub const GitContext = struct {
         if (xy[0] != '.' and xy[0] != ' ') self.summary.staged += 1;
         if (xy[1] != '.' and xy[1] != ' ') self.summary.unstaged += 1;
 
-        // Duplicate the path string since git output will be freed
-        const owned_path = try self.allocator.dupe(u8, final_path);
-        try self.statuses.put(owned_path, status);
+        try self.putStatus(final_path, status);
     }
 
     /// Parse untracked file line: "? <path>"
     fn parseUntrackedFile(self: *GitContext, line: []const u8) !void {
-        const path = std.mem.trim(u8, line[1..], &std.ascii.whitespace);
-        if (path.len == 0) return error.InvalidFormat;
+        const marker = "? ";
+        if (!std.mem.startsWith(u8, line, marker) or line.len == marker.len) return error.InvalidFormat;
 
-        // Duplicate the path string since git output will be freed
-        const owned_path = try self.allocator.dupe(u8, path);
         self.summary.untracked += 1;
-        try self.statuses.put(owned_path, .untracked);
+        try self.putStatus(line[marker.len..], .untracked);
     }
 
     /// Parse the "# branch.ab +<ahead> -<behind>" header line (porcelain v2 --branch).
@@ -343,8 +384,6 @@ test "GitContext parseTrackedFile - path with spaces" {
         ctx.statuses.deinit();
     }
 
-    // Note: Git escapes spaces in paths, but we'll handle the simple case
-    // In real git output, this would be escaped
     try ctx.parseTrackedFile("1 A. N... 100644 100644 100644 abc123 def456 my file.txt");
 
     const status = ctx.statuses.get("my file.txt");
@@ -568,4 +607,98 @@ test "GitContext getStatus - files inherit untracked from current directory" {
     // Any file lookup should return untracked (not clean)
     const status = ctx.getStatus("some_file.txt", false);
     try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, status);
+}
+
+/// Context for parser tests; `prefix` is the listed directory within the repo.
+fn testContext(prefix: []const u8) !GitContext {
+    const allocator = std.testing.allocator;
+    return .{
+        .allocator = allocator,
+        .statuses = std.StringHashMap(types.FileInfo.GitStatus).init(allocator),
+        .rel_prefix = try allocator.dupe(u8, prefix),
+    };
+}
+
+test "GitContext parseStatus - names git would quote without -z" {
+    const names = [_][]const u8{ "blåbær.txt", "北京.txt", "👨‍👩‍👧‍👦.txt", "cafe\u{301}.txt", "a\"b.txt", "a\tb.txt", "a\nb.txt", " a " };
+    inline for (names) |name| {
+        var ctx = try testContext("");
+        defer ctx.deinit();
+        try ctx.parseStatus("1 A. N... 000000 100644 100644 000000 abc123 " ++ name ++ "\x00? u" ++ name ++ "\x00");
+        try std.testing.expectEqual(types.FileInfo.GitStatus.staged_added, ctx.getStatus(name, false));
+        try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, ctx.getStatus("u" ++ name, false));
+    }
+}
+
+test "GitContext parseStatus - rename consumes original path" {
+    var ctx = try testContext("");
+    defer ctx.deinit();
+    // The original path starts with "? " so that leaking it is observable.
+    try ctx.parseStatus("2 R. N... 100644 100644 100644 abc123 abc123 R100 ny fil.txt\x00? old.txt\x00? after.txt\x00");
+    try std.testing.expectEqual(types.FileInfo.GitStatus.staged_renamed, ctx.getStatus("ny fil.txt", false));
+    try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, ctx.getStatus("after.txt", false));
+    try std.testing.expectEqual(@as(u32, 2), ctx.statuses.count());
+    try std.testing.expectEqual(@as(u32, 1), ctx.summary.untracked);
+}
+
+test "GitContext parseStatus - rename without original path is invalid" {
+    var ctx = try testContext("");
+    defer ctx.deinit();
+    try std.testing.expectError(error.InvalidFormat, ctx.parseStatus("2 R. N... 100644 100644 100644 abc123 abc123 R100 new.txt"));
+}
+
+test "GitContext parseStatus - paths are keyed relative to the listed directory" {
+    var ctx = try testContext("sub/");
+    defer ctx.deinit();
+    try ctx.parseStatus("? sub/a.txt\x00? root.txt\x00? sub/dir/\x00");
+    try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, ctx.getStatus("a.txt", false));
+    try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, ctx.getStatus("dir", true));
+    // A same-named file outside the listed directory must not match.
+    try std.testing.expectEqual(types.FileInfo.GitStatus.clean, ctx.getStatus("root.txt", false));
+    // The summary covers the whole repository.
+    try std.testing.expectEqual(@as(u32, 3), ctx.summary.untracked);
+}
+
+test "GitContext parseStatus - listed directory inside an untracked directory" {
+    var ctx = try testContext("new/deep/");
+    defer ctx.deinit();
+    try ctx.parseStatus("? new/\x00");
+    try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, ctx.getStatus("file.txt", false));
+}
+
+test "GitContext init - statuses from a real repository" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(repo);
+    const sub = try std.fmt.allocPrint(allocator, "{s}/sub", .{repo});
+    defer allocator.free(sub);
+
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/old.txt", .data = "content kept across the rename\n" });
+
+    var git = try testContext("");
+    defer git.deinit();
+    const setup = [_][]const []const u8{
+        &.{ "git", "init", "-q" },
+        // Pin the settings the assertions depend on, whatever the user's config.
+        &.{ "git", "config", "core.quotepath", "true" },
+        &.{ "git", "config", "status.renames", "true" },
+        &.{ "git", "add", "." },
+        &.{ "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init" },
+        &.{ "git", "mv", "sub/old.txt", "sub/blå bær.txt" },
+    };
+    for (setup) |argv| allocator.free(try git.runGit(io, repo, argv));
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/北京.txt", .data = "x" });
+
+    var in_sub = try GitContext.init(io, allocator, sub);
+    defer in_sub.deinit();
+    try std.testing.expectEqual(types.FileInfo.GitStatus.staged_renamed, in_sub.getStatus("blå bær.txt", false));
+    try std.testing.expectEqual(types.FileInfo.GitStatus.untracked, in_sub.getStatus("北京.txt", false));
+
+    var in_root = try GitContext.init(io, allocator, repo);
+    defer in_root.deinit();
+    try std.testing.expectEqual(types.FileInfo.GitStatus.staged_renamed, in_root.getStatus("sub", true));
 }
