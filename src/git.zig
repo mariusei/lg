@@ -6,14 +6,40 @@
 //! How:  reads `git status --porcelain=v2 -z`. Under -z paths are unquoted, so
 //!       non-ASCII names match the filesystem, but they are relative to the
 //!       repository root; the prefix is stripped to key them by directory entry.
-//! Dependencies: the `git` executable on PATH; types.zig.
+//!       On macOS both sides are normalized to NFC before they are compared.
+//! Dependencies: the `git` executable on PATH; types.zig; utf8proc (vendored).
 //! Goal: every name git reports for this directory resolves to its status.
 //!
 //! Changelog:
 //! - 2026-12-27: Read status with -z; fix non-ASCII and renamed file status.
+//! - 2026-12-27: Match composed and decomposed names on macOS.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
+
+// Declared here rather than via @cImport, as in filesystem.zig.
+extern fn utf8proc_NFC(str: [*:0]const u8) callconv(.c) ?[*:0]u8;
+extern fn free(ptr: ?*anyopaque) callconv(.c) void;
+
+/// macOS treats composed (NFC) and decomposed (NFD) names as the same file, and
+/// git may report a different form than the directory listing returns. On other
+/// systems they are distinct files, so names must be compared byte for byte.
+const names_ignore_normalization = builtin.os.tag == .macos;
+
+/// Return `path` in the form used for status keys. Caller owns the result.
+fn statusKey(allocator: std.mem.Allocator, path: []const u8, normalize: bool) ![]u8 {
+    if (normalize) {
+        const path_z = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(path_z);
+        // Null means invalid UTF-8 or out of memory; fall back to the raw bytes.
+        if (utf8proc_NFC(path_z.ptr)) |nfc| {
+            defer free(nfc);
+            return allocator.dupe(u8, std.mem.span(nfc));
+        }
+    }
+    return allocator.dupe(u8, path);
+}
 
 pub const StatusSummary = struct {
     staged: u32 = 0,
@@ -80,7 +106,7 @@ pub const GitContext = struct {
         const prefix_out = try self.runGit(io, dir_path, &.{ "git", "rev-parse", "--show-prefix" });
         defer self.allocator.free(prefix_out);
         // Strip only the line terminator: directory names may end in whitespace.
-        self.rel_prefix = try self.allocator.dupe(u8, std.mem.trimEnd(u8, prefix_out, "\r\n"));
+        self.rel_prefix = try statusKey(self.allocator, std.mem.trimEnd(u8, prefix_out, "\r\n"), names_ignore_normalization);
 
         const stdout = try self.runGit(io, dir_path, &.{ "git", "status", "--porcelain=v2", "--branch", "-z" });
         defer self.allocator.free(stdout);
@@ -110,7 +136,10 @@ pub const GitContext = struct {
 
     /// Store status for a root-relative path, keyed relative to rel_prefix.
     /// Paths outside the listed directory are never looked up and are skipped.
-    fn putStatus(self: *GitContext, root_path: []const u8, status: types.FileInfo.GitStatus) !void {
+    fn putStatus(self: *GitContext, reported_path: []const u8, status: types.FileInfo.GitStatus) !void {
+        const root_path = try statusKey(self.allocator, reported_path, names_ignore_normalization);
+        defer self.allocator.free(root_path);
+
         const key = if (std.mem.endsWith(u8, root_path, "/") and std.mem.startsWith(u8, self.rel_prefix, root_path))
             "./" // The listed directory, or a parent of it, is itself the entry
         else if (std.mem.startsWith(u8, root_path, self.rel_prefix))
@@ -118,7 +147,6 @@ pub const GitContext = struct {
         else
             return;
 
-        // Duplicate the path string since git output will be freed
         const owned_key = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned_key);
         try self.statuses.put(owned_key, status);
@@ -208,7 +236,10 @@ pub const GitContext = struct {
     /// Get git status for a specific filename.
     /// Returns .clean if file not found in git status.
     /// For directories, checks if any files inside have changes.
-    pub fn getStatus(self: *const GitContext, filename: []const u8, is_dir: bool) types.FileInfo.GitStatus {
+    pub fn getStatus(self: *const GitContext, listed_name: []const u8, is_dir: bool) types.FileInfo.GitStatus {
+        const filename = statusKey(self.allocator, listed_name, names_ignore_normalization) catch return .clean;
+        defer self.allocator.free(filename);
+
         // Try exact match first
         if (self.statuses.get(filename)) |status| {
             return status;
@@ -749,4 +780,25 @@ test "GitContext init - decomposed (NFD) names on disk" {
     var in_sub = try GitContext.init(io, allocator, sub);
     defer in_sub.deinit();
     try std.testing.expectEqual(@as(usize, 1), try expectNoneClean(io, &in_sub, dir));
+}
+
+test "statusKey - composed and decomposed names share a key only when normalizing" {
+    const allocator = std.testing.allocator;
+    const nfd = "me\u{301}/cafe\u{301}.txt";
+    const nfc = "m\u{e9}/caf\u{e9}.txt";
+
+    const normalized = try statusKey(allocator, nfd, true);
+    defer allocator.free(normalized);
+    try std.testing.expectEqualStrings(nfc, normalized);
+
+    const raw = try statusKey(allocator, nfd, false);
+    defer allocator.free(raw);
+    try std.testing.expectEqualStrings(nfd, raw);
+}
+
+test "statusKey - invalid UTF-8 is kept as is" {
+    const allocator = std.testing.allocator;
+    const key = try statusKey(allocator, "bad\xff.txt", true);
+    defer allocator.free(key);
+    try std.testing.expectEqualStrings("bad\xff.txt", key);
 }
